@@ -14,7 +14,7 @@ typedef uintptr_t ioline_t;
 
 #define GPIOA PIOA
 #define GPIOB PIOB
-#ifdef PIOC
+#if defined(PIOC) && defined(SAM_USE_PIOC) && SAM_USE_PIOC
 #define GPIOC PIOC
 #endif
 #define PAL_NOLINE 0U

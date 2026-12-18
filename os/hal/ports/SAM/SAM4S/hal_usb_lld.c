@@ -19,6 +19,9 @@ static const USBEndpointConfig ep0 = {
   .in_state = &ep0in, .out_state = &ep0out
 };
 static bool setup_pending;
+static uint8_t suspended_in;
+/* Inspect over SWD. A reasserted event can also exhaust the readback loop. */
+static volatile uint32_t csr_readback_timeouts;
 static uint8_t bank[USB_MAX_ENDPOINTS + 1];
 
 #define RX_BANKS (UDP_CSR_RX_DATA_BK0 | UDP_CSR_RX_DATA_BK1)
@@ -37,9 +40,10 @@ static void csr(usbep_t ep, uint32_t set, uint32_t clear) {
     uint32_t status = UDP->UDP_CSR[ep];
     if ((status & (set | clear)) == set || (UDP->UDP_ISR & UDP_ISR_ENDBUSRES) ||
         ((set & UDP_CSR_TXPKTRDY) && (status & (UDP_CSR_TXCOMP | UDP_CSR_RXSETUP)))) {
-      break;
+      return;
     }
   }
+  ++csr_readback_timeouts;
 }
 
 static void reset_fifo(usbep_t ep) {
@@ -50,6 +54,7 @@ static void reset_fifo(usbep_t ep) {
     }
   }
   UDP->UDP_RST_EP = 0;
+  suspended_in &= ~(1U << ep);
   bank[ep] = UDP_CSR_RX_DATA_BK0;
 }
 
@@ -81,6 +86,7 @@ void usb_lld_reset(USBDriver *usbp) {
   UDP->UDP_GLB_STAT = 0;
   UDP->UDP_FADDR = UDP_FADDR_FEN;
   setup_pending = false;
+  suspended_in = 0;
   usbp->epc[0] = &ep0;
   usb_lld_init_endpoint(usbp, 0);
   UDP->UDP_IER = UDP_IER_RXSUSP |
@@ -90,6 +96,8 @@ void usb_lld_reset(USBDriver *usbp) {
 void usb_lld_wakeup_host(USBDriver *usbp) {
   /* DEVICE_REMOTE_WAKEUP must have been enabled by the host. */
   if (usbp->status & 2U) {
+    /* SAM4S 39.7.2 requires RMWUPE before the rising edge of ESR. */
+    UDP->UDP_GLB_STAT |= UDP_GLB_STAT_RMWUPE;
     UDP->UDP_GLB_STAT |= UDP_GLB_STAT_ESR;
     UDP->UDP_GLB_STAT &= ~UDP_GLB_STAT_ESR;
   }
@@ -176,6 +184,10 @@ void usb_lld_start_out(USBDriver *u, usbep_t ep) {
 void usb_lld_start_in(USBDriver *u, usbep_t ep) {
   const USBEndpointConfig *cfg = u->epc[ep];
   USBInEndpointState *s = cfg->in_state;
+  if (suspended_in & (1U << ep)) {
+    /* The previous packet still owns the FIFO. Its TXCOMP starts this one. */
+    return;
+  }
   accept_setup(ep);
   if (ep == 0 && (UDP->UDP_CSR[0] & (UDP_CSR_RXSETUP | RX_BANKS))) {
     /* A new setup or early OUT status owns the FIFO now. */
@@ -249,7 +261,10 @@ static void endpoint_irq(USBDriver *u, usbep_t ep) {
   if (ep == 0 && (flags & RX_BANKS) && !(flags & UDP_CSR_RXBYTECNT_Msk) &&
       (u->ep0state == USB_EP0_IN_TX || u->ep0state == USB_EP0_IN_WAITING_TX0)) {
     /* The host may terminate a descriptor read at a packet boundary. */
-    csr(0, 0, UDP_CSR_TXPKTRDY);
+    if (flags & UDP_CSR_TXPKTRDY) {
+      csr(0, 0, UDP_CSR_TXPKTRDY);
+      reset_fifo(0);
+    }
     csr(0, 0, UDP_CSR_TXCOMP | (flags & RX_BANKS));
     u->transmitting &= ~1U;
     u->ep0state = USB_EP0_OUT_WAITING_STS;
@@ -259,6 +274,15 @@ static void endpoint_irq(USBDriver *u, usbep_t ep) {
   }
   if (flags & UDP_CSR_TXCOMP) {
     csr(ep, 0, UDP_CSR_TXCOMP);
+    if (suspended_in & (1U << ep)) {
+      /* ChibiOS discarded the old transfer. Never complete a new one
+         (including a ZLP) on the old packet's acknowledgement. */
+      suspended_in &= ~(1U << ep);
+      if (u->transmitting & (1U << ep)) {
+        usb_lld_start_in(u, ep);
+      }
+      return;
+    }
     if (u->transmitting & (1U << ep)) {
       if (cfg->in_state->txcnt < cfg->in_state->txsize) {
         usb_lld_start_in(u, ep);
@@ -295,22 +319,24 @@ static void endpoint_irq(USBDriver *u, usbep_t ep) {
 }
 
 static void suspend_endpoints(USBDriver *u) {
-  /* ChibiOS cancels all transfers on suspend. Discard pending data without
-     resetting DTGLE, which the host retains across a normal resume. */
+  /* Cancelling IN data requires a FIFO reset (SAM4S 39.6.2.5), which
+     resets DTGLE. Keep the single queued non-control packet in hardware
+     instead. It is already copied, so QMK can release its source buffer. */
   for (usbep_t ep = 0; ep <= USB_MAX_ENDPOINTS; ++ep) {
     if (!u->epc[ep]) {
       continue;
     }
     uint32_t flags = UDP->UDP_CSR[ep];
     if (flags & UDP_CSR_TXPKTRDY) {
-      csr(ep, 0, UDP_CSR_TXPKTRDY);
-      if (ep != 0 && ep != 3) {
-        /* Cycle the second IN bank as in ASF udd_kill_data_in_fifo. */
-        csr(ep, UDP_CSR_TXPKTRDY, 0);
-        csr(ep, 0, UDP_CSR_TXPKTRDY);
+      if (ep != 0) {
+        suspended_in |= 1U << ep;
+        continue;
       }
+      csr(0, 0, UDP_CSR_TXPKTRDY);
+      reset_fifo(0);
     }
     if (flags & UDP_CSR_TXCOMP) {
+      suspended_in &= ~(1U << ep);
       csr(ep, 0, UDP_CSR_TXCOMP);
     }
     for (unsigned i = 0; i < 2 && (flags & RX_BANKS); ++i) {
@@ -346,6 +372,7 @@ OSAL_IRQ_HANDLER(VectorC8) {
       UDP->UDP_IDR = RESUME;
       UDP->UDP_ICR = RESUME | UDP_ISR_RXSUSP;
       UDP->UDP_IER = UDP_ISR_RXSUSP;
+      UDP->UDP_GLB_STAT &= ~UDP_GLB_STAT_RMWUPE;
       _usb_wakeup(u);
     }
     if (flags & UDP_ISR_SOFINT) {
